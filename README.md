@@ -98,7 +98,10 @@ Use in a model:
 
 ```python
 from layernorm_triton_bwd import layer_norm_autograd
-y = layer_norm_autograd(x, weight, bias)   # x: fp16 or bf16 CUDA tensor of shape (..., N)
+
+# x: fp16 or bf16 CUDA tensor of shape (..., N). weight and bias must have x's dtype,
+# so fp32 parameters (the usual case under autocast) are cast at the call.
+y = layer_norm_autograd(x, weight.to(x.dtype), bias.to(x.dtype))
 ```
 
 ## Limits
@@ -107,6 +110,8 @@ y = layer_norm_autograd(x, weight, bias)   # x: fp16 or bf16 CUDA tensor of shap
 - The softmax kernels' output bits depend on how the input is laid out in memory. Triton compiles a separate variant of a kernel when a row stride is divisible by 16, with a different thread layout, and all four softmax kernels round a few elements differently in the two variants: the same values in a strided view and in a contiguous copy can come out one fp16 unit in the last place apart. `probe_layout.py` measured it; LayerNorm gives the same bits at every stride. Compiling the softmax kernels without that specialization removes the dependence and was measured up to 1.7 times slower (block backward at N = 32768), so it was not kept. The layout check in `softmax_checks.py` therefore requires the per-element bound of every strided view, and the same bits as a contiguous copy only where Triton compiles both launches the same way.
 - That narrowed check passes on the T4, as does everything else `kaggle_run.py run` runs (commit dea0fa3, 2026-11-22). It covers fp16 views at two widths, 5000 and 4992; no bf16 view has been checked. Details are in RESULTS.md under "Strided and non-finite inputs".
 - fp16 and bf16 inputs only, with fp32 statistics. No fp32 input path.
+- `x`, `weight` and `bias` must share one dtype; the LayerNorm launchers raise a `TypeError` otherwise. Under autocast a model's parameters stay fp32, so they are cast at the call, as in the snippet above and in `train_check.py`. The kernels then read the weight and bias rounded to that dtype, and the gradients reach the fp32 parameters through the cast.
+- Every tensor has to be on torch's current CUDA device. Triton picks the GPU for a launch from `torch.cuda.current_device()`, not from the tensors it is given (`JITFunction.run` in Triton 3.6.0). The launchers here look only at whether a tensor is on CUDA, never at which GPU it is on, and they do not switch device. Every run here had all tensors on the current device. With several GPUs, make the tensors' GPU current around the call (`with torch.cuda.device(x.device):`); neither that nor a launch without it has been run.
 - LayerNorm rows must fit one block: N ≤ 32768 for fp16 and bf16. Softmax has no such limit, but above it uses the slower two-pass paths.
 - Tuning constants (the layout switch at N = 16384, the 8-warp cap on the dx kernel, the softmax block limit and tile width) are T4 measurements. Rerun the probe and benchmarks before trusting them on another GPU.
 - The Colab and Kaggle numbers come from different torch and triton versions. RESULTS.md has LayerNorm on both; the two disagree on whether the forward beats `torch.compile` at N ≥ 16384.
