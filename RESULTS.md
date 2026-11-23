@@ -217,7 +217,7 @@ The tables are the second of two runs on this environment. The first, a day earl
 
 ### Correctness
 
-`softmax_checks.py` passed every check it had at the time of these runs on the T4. The layout check added on 2026-11-19 is not among them; see "Strided and non-finite inputs".
+`softmax_checks.py` passed every check it had at the time of these runs on the T4. The layout check added on 2026-11-19 is not among them. It passed in a narrower form on 2026-11-22; see "Strided and non-finite inputs".
 
 - 13 shapes, each on every path that fits: block and online forward, block and tiled backward. N = 40000 is above the single-block limit and runs on the online and tiled paths only. N = 1 passes on the online path, where the tile is one element wide.
 - Each forward output and each dx is checked for finite values, against eager with `allclose`, and against fp64 with the per-element bound. Two launches must be bitwise equal, and a row launched alone must equal the same row from the batch.
@@ -433,7 +433,7 @@ The mutation tests were restructured for this probe so that both judge the same 
 
 ## Strided and non-finite inputs
 
-Run on the Kaggle T4 on 2026-11-19: commit 76138f0, build 20261119T192009-d0afc3a1, torch 2.11.0+cu130, triton 3.6.0. The run's result is FAIL. One check failed. Two more runs the same day, described below, measured the cause and timed a fix. The fix was not kept and the check was narrowed instead. The narrowed check has not run on a GPU.
+Run on the Kaggle T4 on 2026-11-19: commit 76138f0, build 20261119T192009-d0afc3a1, torch 2.11.0+cu130, triton 3.6.0. The run's result is FAIL. One check failed. Two more runs the same day, described below, measured the cause and timed a fix. The fix was not kept and the check was narrowed instead. The narrowed check passed on the same GPU on 2026-11-22, at commit dea0fa3.
 
 Until this run every check case was a contiguous tensor. `check_strided_inputs` feeds each launcher two non-contiguous views of a larger tensor and requires the same bits as contiguous copies: every other row, where the launcher passes the row stride to the kernel, and every other column, where the launcher has to copy. `check_non_finite_rows` puts a NaN, an infinity and a negative infinity into three rows of a LayerNorm forward input.
 
@@ -481,7 +481,7 @@ The same run timed each kernel both ways, one straight after the other, on conti
 | 16384 | 1.018 | 1.027 | 1.014 | 1.133 |
 | 32768 | 1.097 | 1.057 | 1.697 | 1.237 |
 
-These are ratios of means; the ratios of medians agree to 0.002. The largest is the block backward at N = 32768, 6.02 ms against 3.55 ms. It is one run with one timing per cell, but the cells at N = 16384 and 32768 do not stand alone. There the times with Triton's default match the Softmax tables above within 1% (3.53 ms in that table for the block backward at N = 32768), and the times without it match this run's own benchmark tables within 1%, which were measured with the change in place. In that benchmark the block backward at N = 32768 took 6.05 ms, behind `torch.compile` at 4.31 ms, where the kernel as it stands leads by 1.22x. The cells at N = 1024 are less firm: the block forward with Triton's default is 5% faster here than in the table above, and this run's benchmark timed the online forward without it at a mean of 0.0911 ms and a median of 0.0755 ms, so that kernel ran at two speeds.
+These are ratios of means; the ratios of medians agree to 0.002. The largest is the block backward at N = 32768, 6.02 ms against 3.55 ms. This run has one timing per cell, but the cells at N = 16384 and 32768 do not stand alone, and a second run three days later repeated all sixteen (below). There the times with Triton's default match the Softmax tables above within 1% (3.53 ms in that table for the block backward at N = 32768), and the times without it match this run's own benchmark tables within 1%, which were measured with the change in place. In that benchmark the block backward at N = 32768 took 6.05 ms, behind `torch.compile` at 4.31 ms, where the kernel as it stands leads by 1.22x. The cells at N = 1024 are less firm: the block forward with Triton's default is 5% faster here than in the table above, and this run's benchmark timed the online forward without it at a mean of 0.0911 ms and a median of 0.0755 ms, so that kernel ran at two speeds.
 
 Why it is slower: Triton's cache from that run holds the block forward's variants from both compilations, and the listing does not say which compilation produced which. The marks do, because a kernel that leaves its strides out cannot carry a stride mark. Every variant without a stride mark uses 1 element per thread, including the one with the width marked, which is what the changed kernel runs at every benchmark width. Every variant with a stride mark uses 8 elements per thread, alone or beside 1. So Triton seems to need a stride's divisibility before it chooses the wider layout. That is the reading that fits; the generated code was not compared, and only the block forward's variants were listed.
 
@@ -494,14 +494,25 @@ Why it is slower: Triton's cache from that run holds the block forward's variant
 
 The LayerNorm layout checks are unchanged and still require the same bits across the classes.
 
-**What has and has not run on the GPU.**
+**The narrowed check on the GPU.** Run on the Kaggle T4 on 2026-11-22: commit dea0fa3, build 20261122T211203-ca83cf12, torch 2.11.0+cu130, triton 3.6.0. The run's result is PASS. It ran the math probe, the three check scripts, the training-loop check and `probe_layout.py`.
 
-1. The same bits within a divisibility class, with the kernels as they now are: measured twice at width 5000, at commits 4599a99 and f50a1b0, for all four kernels and both classes of stride. At a width divisible by 16 it has not been measured on strided inputs.
-2. The narrowed check itself has run only on a CPU, against the stand-ins and the broken launchers in `layout_cpu_check.py`. That tests the check, not the kernels.
-3. Whether a view that runs one of the two mixed variants stays inside the per-element bound has not been measured. On contiguous inputs softmax has passed the bound with everything marked (widths 768, 1024, 4096, 8192, 20000, 40000) and with nothing marked (7, 127, 1000, 5000). The narrowed check asserts the mixed ones; until it runs on the T4 that is an expectation.
-4. The softmax launchers hand the kernels the right strides and copy where they must, on every path: the first-written check passed at f50a1b0, and the launchers are the same code now.
-5. The softmax mutation tests ran at f50a1b0 against the changed kernels. Against the kernels as they now are they last ran at commit 024a1bc.
-6. The determinism and batch-invariance checks compare launches that have the same row stride. For softmax they hold within one divisibility class and not across the two: the same values in a tensor laid out differently can come out one unit in the last place apart. That is now a documented property of these kernels, not a fault to be fixed.
+1. The narrowed check passes on every path. Every view in the four layouts is inside the per-element bound, including the two where a view runs a variant no contiguous tensor of its width runs. Wherever the check requires the same bits as the contiguous copy, at width 5000 and at 4992, it gets them.
+2. The 13 softmax cases and both softmax mutation tests pass against the kernels as they now are. Before this run the mutation tests had last run against them at commit 024a1bc.
+3. `probe_layout.py` in its current form repeats the earlier grouping. The four softmax kernels split exactly into the two divisibility classes, with the same counts as on 2026-11-19 (5, 8, 217 and 376 of 320000 elements). The three LayerNorm kernels give one group. Recompiled without the specialization, every softmax kernel gives one group.
+4. It timed the sixteen cells a second time, with Triton's default first this time. Time without the specialization divided by time with it:
+
+| N | Forward, block | Forward, online | Backward, block | Backward, tiled |
+|---:|---:|---:|---:|---:|
+| 1024 | 1.072 | 1.090 | 1.011 | 1.013 |
+| 4096 | 1.020 | 0.998 | 1.022 | 0.980 |
+| 16384 | 1.020 | 1.028 | 1.015 | 1.133 |
+| 32768 | 1.130 | 1.062 | 1.686 | 1.243 |
+
+The same seven cells are over 3%, and the largest is the same one, the block backward at N = 32768 (5.96 ms against 3.54 ms). From N = 4096 up the two runs agree within 0.033 in every cell. At N = 1024 the two forward cells moved, the block from 1.117 to 1.072 and the online from 1.303 to 1.090, which is the cell flagged above. The decision does not rest on them.
+
+What this does not cover: the layout check runs fp16 only, six rows, widths 5000 and 4992, one seed. It asserts the bound for the views and does not print how much of it they use. No bf16 view has been checked.
+
+The determinism and batch-invariance checks compare launches that have the same row stride. For softmax they hold within one divisibility class and not across the two: the same values in a tensor laid out differently can come out one unit in the last place apart. That is now a documented property of these kernels, not a fault to be fixed.
 
 ## Fused attention: measured, not built
 
@@ -528,8 +539,8 @@ Limits of the verdict: one head dimension, non-causal, six hand-picked settings 
 
 ## Open items
 
-- The softmax kernels' output bits depend on whether the input's row stride is divisible by 16, because Triton compiles a different variant for it ("Strided and non-finite inputs"). LayerNorm's do not. Compiling without specialization on the strides removes the dependence in all four kernels and costs up to 70% (block backward at N = 32768), so it was not kept. The softmax layout check was narrowed to match, and in that form it has run only on a CPU against stand-ins. Not yet run on a GPU: the narrowed check, and with it any measurement of a strided view's output against the per-element bound in the two mixed variants, and any comparison of a strided view with its contiguous copy at a width divisible by 16. Until that run, whether `kaggle_run.py run` passes at this commit is not known.
-- The timing that decided this is one run with one timing per cell. Why leaving the strides out costs so much at N = 32768 and almost nothing at N = 4096 was not investigated beyond the thread layouts in Triton's cache.
+- The softmax kernels' output bits depend on whether the input's row stride is divisible by 16, because Triton compiles a different variant for it ("Strided and non-finite inputs"). LayerNorm's do not. Compiling without specialization on the strides removes the dependence in all four kernels and costs up to 70% (block backward at N = 32768), so it was not kept. The softmax layout check was narrowed to match and passes on the T4 at commit dea0fa3. It covers fp16 views at two widths and six rows; no bf16 view has been checked, and the check does not report how much of the bound a view uses.
+- The timing that decided this is two runs with one timing per cell each. Why leaving the strides out costs so much at N = 32768 and almost nothing at N = 4096 was not investigated beyond the thread layouts in Triton's cache.
 - Every number and every passed check in this file is from a Tesla T4, compute capability 7.5. Triton's README lists NVIDIA GPUs of compute capability 8.0 or higher as supported hardware (read on 2026-11-19, on `main` and at the v3.6.0 tag), so the T4 is below Triton's stated support. Nothing has been run on a supported GPU.
 - At the magnitude the mutation tests use, the per-element bound shows no advantage over the defaults of `torch.testing.assert_close` against an fp64 reference: both accept every correct output and reject all six planted faults. The bound pulls ahead only when the same faults are planted on smaller values. That rests on six faults chosen by the author, one GPU and one seed. No fault that a well-chosen fixed tolerance misses at ordinary magnitudes has been shown here.
 - The LayerNorm forward bound allows any summation order for the row statistics, which leaves a floor of about 5e-5 for outputs near zero at N = 1024, 20 times fp16 rounding. It accepted a dropped bias of up to 9e-6. Modeling the kernel's actual reduction order would tighten it; that has not been done.
