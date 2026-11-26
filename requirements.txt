@@ -1,6 +1,6 @@
 # The versions on the Kaggle Tesla T4 that every GPU run since 2026-11-16 used. The torch
 # build there is 2.11.0+cu130. Every check that `kaggle_run.py run` runs passed on them
-# at commit dea0fa3 on 2026-11-22. Linux only; Triton does not support macOS or Windows.
+# at commit a9e8c74 on 2026-11-26. Linux only; Triton does not support macOS or Windows.
 #
 # The LayerNorm benchmark tables at the top of the README came from torch 2.14.1 with
 # triton 3.8.0. Timings differ between the two pairs: see Limits in README.md before

@@ -514,6 +514,39 @@ What this does not cover: the layout check runs fp16 only, six rows, widths 5000
 
 The determinism and batch-invariance checks compare launches that have the same row stride. For softmax they hold within one divisibility class and not across the two: the same values in a tensor laid out differently can come out one unit in the last place apart. That is now a documented property of these kernels, not a fault to be fixed.
 
+## The device a kernel launches on
+
+Question: do the launchers run a kernel on the GPU its tensors are on? Triton takes the device for a launch from `torch.cuda.current_device()`, and the stream from that device (`JITFunction.run` in Triton 3.6.0). It never looks at the device of the tensors it is given. Until commit `a9e8c74` the launchers checked only that their tensors were on CUDA. Every earlier run had all tensors on the current device, where that is enough, and a launch with tensors on another device was never run.
+
+The change: each launcher refuses tensors on more than one device (`one_cuda_device` in `common.py`) and makes its tensors' device current around every launch (`launching_on`, which is `torch.cuda.device`). The kernels are unchanged.
+
+`device_checks.py`, Kaggle, two Tesla T4s, torch 2.11.0, triton 3.6.0, commit `a9e8c74`, 2026-11-26. cuda:0 stays torch's current device and every tensor is built on cuda:1. A guard on Triton's launch hook notes the current device at each launch and raises before a launch on any other. The launcher Triton generates calls that hook before it reads a pointer, and returns without launching if the hook raises.
+
+1. The 22 cases of the three check scripts (9 LayerNorm shapes, forward and both backward paths; 13 softmax cases on every path), their three strided-view checks and the non-finite check pass with every tensor on cuda:1. That is 591 kernel launches, every one with cuda:1 current, and cuda:0 is current again afterwards.
+2. Seven calls with one tensor on the other device are refused with a `ValueError` that names each argument's device, before any launch: the weight or the bias in the LayerNorm forward; dy, the weight, mean or rstd in the LayerNorm backward; dy in the softmax backward.
+3. Mutation test. With the device switch taken out of the launchers, the same cases stop at their first launch: "a kernel was about to launch on cuda:0, expected cuda:1". So the check tells a launcher without the switch from one with it.
+4. The switch costs 2.72 microseconds per launcher call with the tensors on the current device and 3.26 with them on another, timed on the CPU side over 20000 rounds each.
+
+The same run passed everything else `kaggle_run.py run` runs, so the changed launchers also pass every check with the tensors on the current device.
+
+What this does not show:
+
+- What the hardware does with a launch on the wrong GPU. The guard stops it first, on purpose.
+- The mutation test stops at the first forward launch. The cases also run both autograd wrappers, but PyTorch may already make a tensor's device current while it runs a backward, so their backward is not a separate test of the switch. The direct calls to the backward launchers are.
+- The mutation tests of the three check scripts were not repeated on cuda:1. They test the error bound, and some launch a faulty kernel directly, with no launcher around it.
+- Two GPUs of one model. Nothing was run on two different models or on more than two GPUs.
+- Every benchmark table in this file was measured before the switch existed. For scale, the fastest cells are the forwards at N = 512, 0.0396 ms for softmax and 0.0418 ms for LayerNorm, so 2.72 microseconds is about 7% of them, and under 1% of the LayerNorm forward from N = 4096 up. At N = 512 and 1024 the comparisons with `torch.compile` are that much less favourable than the tables say; the softmax forward's 0.98x at N = 512 would be about 0.92x. The LayerNorm figure sets a time from Kaggle's CPU against a table from Colab's. The tables were not measured again.
+
+## num_stages
+
+Question: every kernel here is compiled with Triton's default `num_stages`, 3, and that was never measured. Does it matter?
+
+From the source first. In Triton 3.6.0 the NVIDIA backend gives `num_stages` only to passes it runs for compute capability 8.0 and above (`make_ttgir` in `third_party/nvidia/backend/compiler.py`). Below that it runs none of them. The T4 is 7.5.
+
+`probe_stages.py` checks that on the T4 (the same run: commit `a9e8c74`, 2026-11-26). It takes the four launch paths whose kernels loop and gives every kernel on the path `num_stages` 1, 2 and 3: the fused LayerNorm backward at N = 1024, 4096 and 8192; the split backward at 16384 and 32768; the online softmax forward and the tiled softmax backward at 16384, 32768 and 65536. 4096 rows, fp16. In all 22 comparisons with the default, Triton generated the same PTX and the outputs have the same bits. Nothing was timed, because each comparison ran the same program.
+
+So on this GPU the setting does nothing, and the kernels keep the default. On compute capability 8.0 or higher it reaches Triton's loop-pipelining pass and may matter. There the probe times each case whose PTX differs; run it before concluding anything.
+
 ## Fused attention: measured, not built
 
 Question: can a fused Triton attention forward beat PyTorch on this GPU? A fused kernel never writes the L x L score matrix to memory. But it has to do both matrix products itself, and Triton lowers `tl.dot` to plain fp32 multiply-adds below compute capability 8.0 (`lib/Dialect/TritonGPU/Transforms/AccelerateMatmul.cpp`: "Dot op using MMA for compute capability ... has been deprecated. It falls back to the FMA path"; the same text in 3.6.0 and 3.8.0). The T4 is 7.5. PyTorch's matmul uses the T4's tensor cores.
@@ -554,3 +587,6 @@ Limits of the verdict: one head dimension, non-causal, six hand-picked settings 
 - The attention verdict is for the T4 only. On compute capability 8.0 or higher, rerun `probe_attention.py` before deciding anything. Kaggle would not provide such a GPU on this account (2026-11-16): asked for `NvidiaL4X1` it ran two T4s, and asked for `NvidiaL4` it ran a session with no GPU, both without an error. `kaggle_run.py` now fails a run whose GPU is not the one requested.
 - The training-loop check is one small model at LayerNorm width 256 and softmax width 64, fp16, one seed. Nothing was trained in bf16 or at the wide rows, and no training speed was measured.
 - All numbers are from one GPU model. The switch point and the warp cap are T4 measurements; rerun `probe_spills.py` and both benchmarks before trusting them on another GPU.
+- The device check ran on two GPUs of one model, and its guard stops a launch on the wrong GPU, so what such a launch does was not observed ("The device a kernel launches on").
+- Every benchmark table predates the device switch in the launchers, which costs about 3 microseconds per call on Kaggle's CPU: about 7% of the forwards at N = 512, under 1% of the LayerNorm forward from N = 4096 up. The tables were not measured again, and the switch was not made cheaper.
+- `num_stages` was probed on the T4 only, where Triton 3.6.0 gives it to no compiler pass. Nothing is known about it on compute capability 8.0 or higher.

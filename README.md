@@ -20,6 +20,8 @@ The repo also has a softmax built on the same error model, with an online forwar
 | Forward | 1.1–1.4x, except 0.96–0.99x at N = 16384 | a tie up to N = 8192 (0.96–1.07x across three runs); 1.1–1.2x at 16384, 1.3–1.4x at 32768 | about 230 GB/s up to N = 32768 |
 | Backward | 1.9–2.1x up to N = 32768, 1.4x at 65536 | a tie: 0.97–1.01x, except 1.22x at N = 32768 | 220–240 GB/s up to N = 32768 |
 
+Both tables were measured before the launchers gained the device switch described under Limits. It costs about 3 microseconds per call: about 7% at N = 512, under 1% from N = 4096.
+
 Softmax is not a speed win over inductor. It is here because its error model has to budget for the GPU's approximate exp and division, and the GPU run is the only test of that budget: every element of every case stayed inside its bound. `probe_math.py` then measures the budgets directly: on the T4 the worst exp, division and 1 / sqrt results use 0.50, 0.41 and 0.31 of what the model allows. It also shows Triton's exp slightly outside the bound NVIDIA documents for `__expf`, so the budget rests on that measurement and not on the documentation.
 
 Both autograd wrappers were then put inside a model. `train_check.py` trains a small transformer on the T4 three times from the same weights and batches: with PyTorch's LayerNorm and softmax, with PyTorch operations held to the kernels' fp16 contract, and with the Triton wrappers. Every parameter's gradient agrees within 0.1%, at initialization and partly trained; the Triton loss stays within 3e-4 of the reference at every one of 300 steps and all three runs end at the same loss and 100% held-out accuracy; and two deliberately wrong backwards are rejected by 20 to 450 times the limit.
@@ -53,9 +55,11 @@ LayerNorm kernels are a Triton tutorial. The verification is the point of this r
 | `softmax_cpu_check.py` | The softmax error bound against an fp32 emulation of the kernels; runs without a GPU or Triton |
 | `layout_cpu_check.py` | The strided-input and non-finite-input checks against the stand-ins and against deliberately broken launchers; runs without a GPU or Triton |
 | `train_check.py` | Training-loop check: a small transformer trained through both autograd wrappers, against PyTorch's operations, with mutation tests |
+| `device_checks.py` | Whether the launchers run each kernel on the GPU its tensors are on: every check case again on a second GPU, with a guard on Triton's launch hook and a mutation test. Needs two GPUs |
+| `probe_stages.py` | Whether Triton's `num_stages` setting changes the kernels that loop: generated code and output bits at 1, 2 and 3 |
 | `kaggle_run.py` | Runs the checks or benchmarks on a Kaggle T4 from the command line and returns the result |
 | `requirements.txt` | The torch and triton versions of the last GPU run |
-| `.github/workflows/ci.yml` | Runs the linter and the four CPU scripts on every push. No GPU, so no kernel runs there |
+| `.github/workflows/ci.yml` | Runs the linter and the CPU scripts on every push. No GPU, so no kernel runs there |
 | `RESULTS.md` | Measurements and decisions |
 
 ## Running
@@ -79,12 +83,14 @@ python softmax_cpu_check.py                   # error-model check, no GPU needed
 python layout_cpu_check.py                    # can the layout and non-finite checks fail? no GPU needed
 python train_check.py                         # train a small model through both autograd wrappers
 python train_check.py --emulate               # the same script on the CPU, without Triton: tests the script
+python device_checks.py                       # is each kernel launched on the GPU its tensors are on? needs two GPUs
+python probe_stages.py                        # does Triton's num_stages setting change the kernels that loop?
 ```
 
 Without a local GPU, `kaggle_run.py` does the upload and the run. It needs the [Kaggle CLI](https://github.com/Kaggle/kaggle-cli) (`uv tool install kaggle --with six`, then `kaggle auth login`) and the kernel owner in `KERNEL_ID` at the top of the script set to your Kaggle username.
 
 ```
-python kaggle_run.py run            # math probe, every check and the training-loop check on a Kaggle T4, a few minutes
+python kaggle_run.py run            # math probe, every check, the training loop and the second-GPU check, a few minutes
 python kaggle_run.py run --bench    # checks plus every benchmark
 ```
 
@@ -92,7 +98,7 @@ It packs every module into one private Kaggle script, so a file cannot be left o
 
 Every check prints an `ok` line; a failure raises with the check name and, for the bound, the worst element. The benchmarks include eager PyTorch and `torch.compile` columns; `--no-compile` leaves the compiled one out.
 
-Every push also runs `ruff check` and the four CPU scripts (`softmax_cpu_check.py`, `probe_tolerances.py --emulate`, `train_check.py --emulate`, `layout_cpu_check.py`) on GitHub Actions. The hosted runners have no GPU and the emulation replaces every kernel launch, so the badge at the top says the error model and the scripts hold together. It says nothing about the kernels; only a GPU run does.
+Every push also runs `ruff check`, the four CPU scripts (`softmax_cpu_check.py`, `probe_tolerances.py --emulate`, `train_check.py --emulate`, `layout_cpu_check.py`) and the self-tests of `device_checks.py` and `probe_stages.py` on GitHub Actions. The hosted runners have no GPU and the emulation replaces every kernel launch, so the badge at the top says the error model and the scripts hold together. It says nothing about the kernels; only a GPU run does.
 
 Use in a model:
 
@@ -108,10 +114,12 @@ y = layer_norm_autograd(x, weight.to(x.dtype), bias.to(x.dtype))
 
 - Every number and every passed check is from a Tesla T4, compute capability 7.5. [Triton's README](https://github.com/triton-lang/triton/blob/main/README.md) lists NVIDIA GPUs of compute capability 8.0 or higher as supported hardware, so the T4 is below Triton's stated support. Nothing here has run on a supported GPU.
 - The softmax kernels' output bits depend on how the input is laid out in memory. Triton compiles a separate variant of a kernel when a row stride is divisible by 16, with a different thread layout, and all four softmax kernels round a few elements differently in the two variants: the same values in a strided view and in a contiguous copy can come out one fp16 unit in the last place apart. `probe_layout.py` measured it; LayerNorm gives the same bits at every stride. Compiling the softmax kernels without that specialization removes the dependence and was measured up to 1.7 times slower (block backward at N = 32768), so it was not kept. The layout check in `softmax_checks.py` therefore requires the per-element bound of every strided view, and the same bits as a contiguous copy only where Triton compiles both launches the same way.
-- That narrowed check passes on the T4, as does everything else `kaggle_run.py run` runs (commit dea0fa3, 2026-11-22). It covers fp16 views at two widths, 5000 and 4992; no bf16 view has been checked. Details are in RESULTS.md under "Strided and non-finite inputs".
+- That narrowed check passes on the T4, as does everything else `kaggle_run.py run` runs (commit a9e8c74, 2026-11-26). It covers fp16 views at two widths, 5000 and 4992; no bf16 view has been checked. Details are in RESULTS.md under "Strided and non-finite inputs".
 - fp16 and bf16 inputs only, with fp32 statistics. No fp32 input path.
 - `x`, `weight` and `bias` must share one dtype; the LayerNorm launchers raise a `TypeError` otherwise. Under autocast a model's parameters stay fp32, so they are cast at the call, as in the snippet above and in `train_check.py`. The kernels then read the weight and bias rounded to that dtype, and the gradients reach the fp32 parameters through the cast.
-- Every tensor has to be on torch's current CUDA device. Triton picks the GPU for a launch from `torch.cuda.current_device()`, not from the tensors it is given (`JITFunction.run` in Triton 3.6.0). The launchers here look only at whether a tensor is on CUDA, never at which GPU it is on, and they do not switch device. Every run here had all tensors on the current device. With several GPUs, make the tensors' GPU current around the call (`with torch.cuda.device(x.device):`); neither that nor a launch without it has been run.
+- All of a call's tensors have to be on one CUDA device; it need not be torch's current one. Triton picks the GPU for a launch from `torch.cuda.current_device()`, not from the tensors it is given (`JITFunction.run` in Triton 3.6.0), so the launchers make their tensors' GPU current around each launch and refuse tensors on two devices. `device_checks.py` checked that on two T4s, with a guard that stops a launch on the wrong GPU before it reaches the hardware (commit a9e8c74, 2026-11-26). It was not run on two different GPU models, and what a launch on the wrong GPU would do was never observed.
+- The device switch adds about 3 microseconds to every launcher call (2.72 measured on Kaggle's CPU), and every benchmark table was measured before it existed. That is about 7% of the fastest cells, the forwards at N = 512 (0.0396 ms for softmax, 0.0418 ms for LayerNorm), and under 1% of the LayerNorm forward from N = 4096 up. So at N = 512 and 1024 the comparisons with `torch.compile` are that much less favourable than the tables say. The tables have not been measured again.
+- `num_stages` is left at Triton's default. On the T4 it changes nothing: Triton 3.6.0 gives it to no compiler pass below compute capability 8.0, and `probe_stages.py` found the same generated code and the same output bits at 1, 2 and 3 for every kernel that loops. On a newer GPU it may matter; run the probe there.
 - LayerNorm rows must fit one block: N ≤ 32768 for fp16 and bf16. Softmax has no such limit, but above it uses the slower two-pass paths.
 - Tuning constants (the layout switch at N = 16384, the 8-warp cap on the dx kernel, the softmax block limit and tile width) are T4 measurements. Rerun the probe and benchmarks before trusting them on another GPU.
 - The Colab and Kaggle numbers come from different torch and triton versions. RESULTS.md has LayerNorm on both; the two disagree on whether the forward beats `torch.compile` at N ≥ 16384.
