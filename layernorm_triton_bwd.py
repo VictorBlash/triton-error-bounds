@@ -40,7 +40,7 @@ import torch
 import triton
 import triton.language as tl
 
-from common import num_warps_for
+from common import launching_on, num_warps_for, one_cuda_device
 from layernorm_triton import EPS, layer_norm_triton_fwd, validate_inputs
 
 PATHS = ("fused", "split")
@@ -235,6 +235,8 @@ def _prepare_rows(
     Raises:
         TypeError, ValueError: dtype, device or shape problems.
     """
+    # First, so that the error names this launcher's own arguments.
+    one_cuda_device(dy=dy, x=x, weight=weight, mean=mean, rstd=rstd)
     # Reuse the forward validation. bias is not an input here, so pass weight in its place.
     block_size = validate_inputs(x, weight, weight)
     if dy.shape != x.shape or dy.dtype != x.dtype:
@@ -382,8 +384,10 @@ def layer_norm_triton_bwd(
         return torch.empty_like(x), zeros, zeros.clone()
 
     impl = _IMPL[path or default_path(x.shape[-1])]
-    # The kernels index weight, mean and rstd as packed arrays, so a strided one is copied first.
-    dx, dw, db = impl(dy_rows, x_rows, weight.contiguous(), mean.contiguous(), rstd.contiguous(), block_size)
+    # Triton launches on torch's current device, so make it the one the tensors are on.
+    with launching_on(x.device):
+        # The kernels index weight, mean and rstd as packed arrays, so a strided one is copied first.
+        dx, dw, db = impl(dy_rows, x_rows, weight.contiguous(), mean.contiguous(), rstd.contiguous(), block_size)
     return dx.reshape(x.shape), dw.to(weight.dtype), db.to(weight.dtype)
 
 

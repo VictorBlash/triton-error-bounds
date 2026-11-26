@@ -45,3 +45,7 @@ jobs:
         run: python train_check.py --emulate
       - name: Layout and non-finite checks against stand-ins and broken launchers
         run: python layout_cpu_check.py
+      - name: Device rule and launch guard, without a GPU
+        run: python device_checks.py --self-test
+      - name: num_stages wrapper, without a GPU
+        run: python probe_stages.py --self-test

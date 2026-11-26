@@ -43,10 +43,12 @@ from common import (
     assert_same_bits,
     bound_rejects_mutant,
     compile_fresh,
+    launching_on,
     mean_cell,
     mean_err,
     mul_err,
     num_warps_for,
+    one_cuda_device,
     parity_tolerances,
     print_median_table,
     require_cuda,
@@ -125,14 +127,14 @@ def validate_inputs(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor) -
 
     Raises:
         TypeError: dtype is not fp16/bf16, or dtypes differ.
-        ValueError: shapes mismatch, device is not CUDA, or N exceeds the single-block limit.
+        ValueError: shapes mismatch, a tensor is not on CUDA, the tensors are on more than
+            one device, or N exceeds the single-block limit.
     """
     if x.dtype not in UNIT_ROUNDOFF:
         raise TypeError(f"x must be float16 or bfloat16, got {x.dtype}")
     if weight.dtype != x.dtype or bias.dtype != x.dtype:
         raise TypeError("weight and bias must have the same dtype as x")
-    if not (x.is_cuda and weight.is_cuda and bias.is_cuda):
-        raise ValueError("x, weight and bias must be CUDA tensors")
+    one_cuda_device(x=x, weight=weight, bias=bias)
     n = x.shape[-1]
     if n == 0 or weight.shape != (n,) or bias.shape != (n,):
         raise ValueError(f"expected weight and bias of shape ({n},), got {tuple(weight.shape)} and {tuple(bias.shape)}")
@@ -175,20 +177,22 @@ def layer_norm_triton_fwd(
     if m == 0:
         return y.reshape(x.shape), mean, rstd
 
-    _layer_norm_fwd_kernel[(m,)](
-        rows,
-        y,
-        weight.contiguous(),
-        bias.contiguous(),
-        mean,
-        rstd,
-        rows.stride(0),
-        y.stride(0),
-        n,
-        eps,
-        BLOCK_SIZE=block_size,
-        num_warps=num_warps_for(block_size),
-    )
+    # Triton launches on torch's current device, so make it the one the tensors are on.
+    with launching_on(x.device):
+        _layer_norm_fwd_kernel[(m,)](
+            rows,
+            y,
+            weight.contiguous(),
+            bias.contiguous(),
+            mean,
+            rstd,
+            rows.stride(0),
+            y.stride(0),
+            n,
+            eps,
+            BLOCK_SIZE=block_size,
+            num_warps=num_warps_for(block_size),
+        )
     return y.reshape(x.shape), mean, rstd
 
 

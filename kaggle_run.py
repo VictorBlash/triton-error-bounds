@@ -15,7 +15,7 @@ Needs the Kaggle CLI on PATH and a logged-in account:
     uv tool install kaggle --with six
     kaggle auth login
 
-Usage: python kaggle_run.py run                 (math probe, checks and training-loop check, no benchmarks)
+Usage: python kaggle_run.py run                 (math probe, checks, training loop, second GPU; no benchmarks)
        python kaggle_run.py run --bench         (checks plus every benchmark)
        python kaggle_run.py run --cmd "python softmax_checks.py --no-compile"
        python kaggle_run.py run --internet --cmd "python -m pip install -q --target /tmp/t triton==3.8.0" \
@@ -62,6 +62,11 @@ CHECK_SCRIPTS = ("layernorm_triton.py", "layernorm_bwd_checks.py", "softmax_chec
 MATH_PROBE = ["python", "probe_math.py"]
 # Runs after the checks: it trains a small model through the autograd wrappers.
 TRAIN_CHECK = ["python", "train_check.py"]
+# Runs last: it repeats every case with the tensors on the second GPU. On an accelerator
+# that has two, fewer than two is a failure, not a skip. On any other the script says in
+# the result that it checked nothing about devices.
+DEVICE_CHECK = ["python", "device_checks.py"]
+TWO_GPU_ACCELERATORS = {"NvidiaTeslaT4"}
 
 POLL_SECONDS = 15
 RUNNING_STATES = {"QUEUED", "RUNNING", "NEW_SCRIPT"}
@@ -178,10 +183,11 @@ def git_state() -> tuple[str, bool]:
     return commit, bool(status.strip())
 
 
-def default_commands(bench: bool) -> list[list[str]]:
-    """Commands for a standard run: math probe, check scripts (benchmarks only if asked), training-loop check."""
+def default_commands(bench: bool, accelerator: str = ACCELERATOR) -> list[list[str]]:
+    """Commands for a standard run: math probe, check scripts (benchmarks only if asked), training loop, devices."""
     extra = [] if bench else ["--skip-bench"]
-    return [MATH_PROBE, *(["python", script, *extra] for script in CHECK_SCRIPTS), TRAIN_CHECK]
+    devices = [*DEVICE_CHECK, "--require-two-gpus"] if accelerator in TWO_GPU_ACCELERATORS else DEVICE_CHECK
+    return [MATH_PROBE, *(["python", script, *extra] for script in CHECK_SCRIPTS), TRAIN_CHECK, devices]
 
 
 def render_kernel(files: dict[str, bytes], commands: list[list[str]], commit: str, dirty: bool, build_id: str) -> str:
@@ -369,7 +375,7 @@ def main() -> int:
     parser.add_argument("--wait-minutes", type=float, default=45, help="run: how long to wait for the result")
     args = parser.parse_args()
 
-    commands = [shlex.split(c) for c in args.cmd] if args.cmd else default_commands(args.bench)
+    commands = [shlex.split(c) for c in args.cmd] if args.cmd else default_commands(args.bench, args.accelerator)
     try:
         if args.action == "status":
             print(kernel_status(args.kernel))

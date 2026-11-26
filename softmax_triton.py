@@ -34,7 +34,7 @@ import torch
 import triton
 import triton.language as tl
 
-from common import UNIT_ROUNDOFF, num_warps_for
+from common import UNIT_ROUNDOFF, launching_on, num_warps_for, one_cuda_device
 
 FWD_PATHS = ("block", "online")
 BWD_PATHS = ("block", "tiled")
@@ -237,16 +237,18 @@ def softmax_triton(x: torch.Tensor, path: str | None = None) -> torch.Tensor:
     if m == 0:
         return y.reshape(x.shape)
     chosen = _resolve_path(path, FWD_PATHS, default_fwd_path(n), n)
-    if chosen == "block":
-        block = triton.next_power_of_2(n)
-        _softmax_fwd_block_kernel[(m,)](
-            rows, y, rows.stride(0), y.stride(0), n, BLOCK_SIZE=block, num_warps=num_warps_for(block)
-        )
-    else:
-        tile = tile_for(n)
-        _softmax_fwd_online_kernel[(m,)](
-            rows, y, rows.stride(0), y.stride(0), n, BLOCK_N=tile, num_warps=num_warps_for(tile)
-        )
+    # Triton launches on torch's current device, so make it the one the tensors are on.
+    with launching_on(x.device):
+        if chosen == "block":
+            block = triton.next_power_of_2(n)
+            _softmax_fwd_block_kernel[(m,)](
+                rows, y, rows.stride(0), y.stride(0), n, BLOCK_SIZE=block, num_warps=num_warps_for(block)
+            )
+        else:
+            tile = tile_for(n)
+            _softmax_fwd_online_kernel[(m,)](
+                rows, y, rows.stride(0), y.stride(0), n, BLOCK_N=tile, num_warps=num_warps_for(tile)
+            )
     return y.reshape(x.shape)
 
 
@@ -269,22 +271,25 @@ def softmax_triton_bwd(dy: torch.Tensor, y: torch.Tensor, path: str | None = Non
         raise ValueError("dy must have the same shape and dtype as y")
     y_rows = _rows(y, "y")
     dy_rows = _rows(dy, "dy")
+    one_cuda_device(y=y, dy=dy)
     m, n = y_rows.shape
     dx = torch.empty_like(y_rows)
     if m == 0:
         return dx.reshape(y.shape)
     chosen = _resolve_path(path, BWD_PATHS, default_bwd_path(n), n)
     strides = (dy_rows.stride(0), y_rows.stride(0), dx.stride(0))
-    if chosen == "block":
-        block = triton.next_power_of_2(n)
-        _softmax_bwd_block_kernel[(m,)](
-            dy_rows, y_rows, dx, *strides, n, BLOCK_SIZE=block, num_warps=num_warps_for(block)
-        )
-    else:
-        tile = tile_for(n)
-        _softmax_bwd_tiled_kernel[(m,)](
-            dy_rows, y_rows, dx, *strides, n, BLOCK_N=tile, num_warps=num_warps_for(tile)
-        )
+    # Triton launches on torch's current device, so make it the one the tensors are on.
+    with launching_on(y.device):
+        if chosen == "block":
+            block = triton.next_power_of_2(n)
+            _softmax_bwd_block_kernel[(m,)](
+                dy_rows, y_rows, dx, *strides, n, BLOCK_SIZE=block, num_warps=num_warps_for(block)
+            )
+        else:
+            tile = tile_for(n)
+            _softmax_bwd_tiled_kernel[(m,)](
+                dy_rows, y_rows, dx, *strides, n, BLOCK_N=tile, num_warps=num_warps_for(tile)
+            )
     return dx.reshape(y.shape)
 
 

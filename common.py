@@ -147,6 +147,41 @@ def num_warps_for(block_size: int) -> int:
     return min(max(block_size // 256, 1), 8)
 
 
+def one_cuda_device(**tensors: torch.Tensor) -> torch.device:
+    """The CUDA device that every one of a launcher's tensors is on.
+
+    A kernel reaches all of its tensors through pointers on the GPU it runs on, so tensors
+    on two GPUs cannot go into one launch.
+
+    Args:
+        tensors: the tensors, by argument name.
+
+    Returns:
+        The device they share.
+
+    Raises:
+        ValueError: a tensor is not on a CUDA device, or the tensors are on more than one.
+    """
+    devices = {t.device for t in tensors.values()}
+    where = ", ".join(f"{name} on {t.device}" for name, t in tensors.items())
+    if any(device.type != "cuda" for device in devices):
+        raise ValueError(f"{', '.join(tensors)} must be CUDA tensors, got {where}")
+    if len(devices) != 1:
+        raise ValueError(f"{', '.join(tensors)} must be on one CUDA device, got {where}")
+    return devices.pop()
+
+
+def launching_on(device: torch.device) -> torch.cuda.device:
+    """Context manager: `device` is torch's current CUDA device for the kernel launches inside it.
+
+    Triton takes the GPU for a launch from torch.cuda.current_device(), not from the tensors
+    it is given (JITFunction.run in Triton 3.6.0). A launcher therefore makes its tensors'
+    device current around every launch. The device that was current before is current
+    again on exit.
+    """
+    return torch.cuda.device(device)
+
+
 def compile_fresh(fn: Callable[..., torch.Tensor]) -> Callable[..., torch.Tensor]:
     """torch.compile of `fn`, specialized to the next shape it sees.
 
